@@ -139,12 +139,16 @@ def render_file(path, report, limit):
         )
     return "\n".join(chunks)
 
-
 def ask(model, prompt):
     body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"},
+        "contents": [
+            {"parts": [{"text": prompt}]}
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+        },
     }
+
     request = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         data=json.dumps(body).encode("utf-8"),
@@ -153,27 +157,63 @@ def ask(model, prompt):
             "x-goog-api-key": os.environ["GEMINI_API_KEY"],
         },
     )
-    with urllib.request.urlopen(request, timeout=300) as response:
-        parts = json.load(response)["candidates"][0]["content"]["parts"]
-    return json.loads("".join(part.get("text", "") for part in parts))
+
+    with urllib.request.urlopen(request, timeout=120) as response:
+        data = json.load(response)
+
+    parts = data["candidates"][0]["content"]["parts"]
+
+    return json.loads(
+        "".join(part.get("text", "") for part in parts)
+    )
 
 
 def call_gemini(prompt):
+
     if not os.environ.get("GEMINI_API_KEY"):
         sys.exit("Missing GEMINI_API_KEY Actions secret.")
+
     for model in MODELS:
-        for delay in (20, 60, 0):
+
+        for attempt in range(4):
+
             try:
+                print(
+                    f"Trying {model} | Attempt {attempt + 1}/4"
+                )
+
                 return ask(model, prompt)
+
             except urllib.error.HTTPError as exc:
+
                 print(f"{model}: HTTP {exc.code}")
+
                 if exc.code == 404:
                     break
-                if exc.code not in (429, 500, 503, 504):
-                    raise
-                time.sleep(delay)
-    sys.exit("Gemini is unavailable. Run the workflow again later.")
 
+                if exc.code not in (429, 500, 502, 503, 504):
+                    raise
+
+            except (
+                TimeoutError,
+                urllib.error.URLError,
+                ConnectionError
+            ) as exc:
+
+                print(f"{model}: Network error: {exc}")
+
+            if attempt < 3:
+                delay = min(15 * (2 ** attempt), 90)
+
+                print(f"Retrying in {delay} seconds...")
+                time.sleep(delay)
+
+            else:
+                print(f"{model} failed. Trying fallback model.")
+
+    sys.exit(
+        "All Gemini models failed. Please rerun the workflow later."
+    )
 
 def patch_paths(patch, editable):
     if not patch.startswith("diff --git "):
