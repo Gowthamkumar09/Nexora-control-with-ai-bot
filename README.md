@@ -1,3 +1,5 @@
+> ✅ **Current version** — phone-to-laptop control. Older version: [laptop-control-and-tracking-system](https://github.com/Gowthamkumar09/laptop-control-and-tracking-system).
+
 # Nexora — Remote Laptop Control Server
 
 Cloud backend for **Nexora**, an AI-powered remote laptop monitoring and control system.
