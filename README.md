@@ -100,6 +100,41 @@ The server supports validated commands such as:
 
 Commands are restricted using an allowlist before being sent to the laptop.
 
+#### Power controls & screenshot (merged 2026-12-21)
+
+Screenshot capture and the power controls (lock, sleep, restart,
+shutdown) were merged in from the older
+[laptop-control-and-tracking-system](https://github.com/Gowthamkumar09/laptop-control-and-tracking-system)
+(archived). Its ngrok tunnel, emailed control link, live MJPEG screen
+stream, hibernate and logout were intentionally **not** ported —
+Nexora's authenticated cloud model is safer, and a still screenshot
+covers the screen-check use case without streaming the desktop.
+
+Safety design:
+
+- Every power/screenshot route requires the `REMOTE_TOKEN` bearer
+  token and is `POST`-only — no `GET` request can trigger anything.
+- **All four** power commands (lock, sleep, restart, shutdown)
+  require explicit confirmation: first
+  `POST /command/{laptop_id}/confirmation` with `{"command": "sleep"}`
+  to get a one-time token (expires in 60 seconds, bound to that exact
+  laptop + command, cannot be replayed), show the user a confirm
+  prompt, then `POST /command/{laptop_id}` with
+  `{"command": "sleep", "confirmation_token": "..."}`.
+  The AI assistant follows the same flow for all four commands.
+  > ⚠️ Behaviour change: lock/sleep previously ran immediately;
+  > clients must now do the confirmation step for them too.
+- The Windows agent re-checks commands against its own allowlist,
+  refuses power commands on non-Windows platforms, and runs a fixed
+  argv per command with `shell=False` — no user input ever reaches a
+  shell. Restart/shutdown keep a 10-second delay.
+- `POST /screenshot/{laptop_id}` returns a PNG of the laptop screen
+  to the authenticated caller only (`Cache-Control: no-store`); the
+  server relays it in memory and never stores or logs it. The agent
+  also saves a timestamped copy under `Pictures/NexoraScreenshots`.
+  The older `take_screenshot` command still works and now saves
+  timestamped copies instead of overwriting one file.
+
 ### AI Assistant
 
 Nexora integrates Google's Gemini API to understand natural-language requests.
@@ -116,7 +151,7 @@ Take a screenshot
 
 The AI converts supported requests into structured commands that the server validates before execution.
 
-Restart and shutdown requests require confirmation.
+Lock, sleep, restart and shutdown requests all require confirmation.
 
 ## Technology Stack
 
@@ -238,6 +273,22 @@ GET /laptops
 
 ```http
 POST /command/{laptop_id}
+Authorization: Bearer <REMOTE_TOKEN>
+```
+
+### Request Power Confirmation Token
+
+```http
+POST /command/{laptop_id}/confirmation
+Authorization: Bearer <REMOTE_TOKEN>
+{"command": "lock" | "sleep" | "restart" | "shutdown"}
+```
+
+### Capture Screenshot (returns PNG)
+
+```http
+POST /screenshot/{laptop_id}
+Authorization: Bearer <REMOTE_TOKEN>
 ```
 
 ### AI Assistant
@@ -260,7 +311,9 @@ Nexora uses several security mechanisms:
 - Environment-based secrets
 - Command allowlisting
 - Heartbeat-based laptop availability
-- Confirmation for restart/shutdown
+- One-time, expiring confirmation tokens for lock/sleep/restart/shutdown
+- Agent-side command allowlist, Windows-only power guard, fixed argv with `shell=False`
+- Screenshots returned only to authenticated callers, never stored by the server
 - WebSocket communication between the server and laptop agent
 
 Sensitive credentials should never be stored directly in source code.

@@ -1,6 +1,9 @@
 
 import asyncio
+import base64
 import difflib
+import io
+from datetime import datetime
 import json
 import os
 import platform
@@ -55,6 +58,84 @@ IGNORED_DIRS = {
 }
 
 battery_history = []
+
+# Power controls merged from laptop-control-and-tracking-system.
+# Fixed argv allowlist: no part of a command ever comes from user
+# input, and commands are never run through a shell.
+POWER_COMMAND_ARGV = {
+    "lock": ("rundll32.exe", "user32.dll,LockWorkStation"),
+    "sleep": ("rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"),
+    "restart": ("shutdown", "/r", "/t", "10"),
+    "shutdown": ("shutdown", "/s", "/t", "10"),
+}
+
+POWER_COMMAND_MESSAGES = {
+    "lock": "Laptop lock requested.",
+    "sleep": "Sleep requested.",
+    "restart": "Laptop will restart in 10 seconds.",
+    "shutdown": "Laptop will shut down in 10 seconds.",
+}
+
+MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+
+# Defense in depth: even if the server sent something unexpected,
+# the agent only executes commands on this list.
+AGENT_ALLOWED_COMMANDS = {
+    "lock", "sleep", "restart", "shutdown",
+    "open_chrome", "open_notepad", "open_calculator",
+    "open_youtube", "open_google", "open_downloads",
+    "open_documents", "take_screenshot",
+    "volume_up", "volume_down", "mute", "play_pause",
+    "get_status", "close_chrome", "close_notepad",
+    "close_calculator", "minimize_window", "maximize_window",
+    "restore_window", "switch_window", "show_desktop",
+}
+
+
+def run_power_command(command, system=None):
+    """Run an allowlisted Windows power command (no shell, fixed argv)."""
+    argv = POWER_COMMAND_ARGV.get(command)
+    if argv is None:
+        return f"Unknown command: {command}"
+
+    if (system or platform.system()) != "Windows":
+        return (
+            f"Power command '{command}' is only supported on Windows."
+        )
+
+    subprocess.run(list(argv), shell=False, check=False)
+    return POWER_COMMAND_MESSAGES[command]
+
+
+def capture_screenshot_png():
+    """Capture the screen as PNG bytes (in memory)."""
+    image = pyautogui.screenshot()
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def save_screenshot_copy(png_bytes):
+    """Save a timestamped copy under Pictures; return its path."""
+    folder = Path.home() / "Pictures" / "NexoraScreenshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = folder / f"screenshot_{stamp}.png"
+    path.write_bytes(png_bytes)
+    return path
+
+
+def handle_screenshot_request():
+    """Return a base64 PNG screenshot payload for the server."""
+    png_bytes = capture_screenshot_png()
+    if len(png_bytes) > MAX_SCREENSHOT_BYTES:
+        return {"error": "Screenshot is too large to send."}
+    try:
+        save_screenshot_copy(png_bytes)
+    except OSError:
+        pass  # Returning the image matters more than the local copy.
+    return {"image_base64": base64.b64encode(png_bytes).decode("ascii")}
+
 
 # Opaque file IDs map to files found by this agent.
 # The server should send file IDs back, not trust arbitrary paths.
@@ -386,27 +467,8 @@ async def execute_command(command):
     print(f"Executing command: {command}")
 
     try:
-        if command == "lock":
-            subprocess.run(
-                ["rundll32.exe", "user32.dll,LockWorkStation"],
-                check=False,
-            )
-            return "Laptop lock requested."
-
-        elif command == "sleep":
-            subprocess.run(
-                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                check=False,
-            )
-            return "Sleep requested."
-
-        elif command == "restart":
-            subprocess.run(["shutdown", "/r", "/t", "10"], check=False)
-            return "Laptop will restart in 10 seconds."
-
-        elif command == "shutdown":
-            subprocess.run(["shutdown", "/s", "/t", "10"], check=False)
-            return "Laptop will shut down in 10 seconds."
+        if command in POWER_COMMAND_ARGV:
+            return run_power_command(command)
 
         elif command == "open_chrome":
             chrome_path = (
@@ -454,11 +516,9 @@ async def execute_command(command):
             return "Documents folder opened."
 
         elif command == "take_screenshot":
-            pictures = Path.home() / "Pictures"
-            pictures.mkdir(parents=True, exist_ok=True)
-            screenshot_path = pictures / "remote_screenshot.png"
-            screenshot = pyautogui.screenshot()
-            screenshot.save(str(screenshot_path))
+            screenshot_path = save_screenshot_copy(
+                capture_screenshot_png()
+            )
             return f"Screenshot saved to {screenshot_path}"
 
         elif command == "volume_up":
@@ -614,12 +674,36 @@ async def receive_commands(websocket):
                 print(f"File open result: {result}")
                 continue
 
+            if message_type == "screenshot_request":
+                request_id = data.get("request_id")
+                if not isinstance(request_id, str) or not request_id:
+                    print("Ignored invalid screenshot request.")
+                    continue
+
+                try:
+                    payload = await asyncio.to_thread(
+                        handle_screenshot_request
+                    )
+                except Exception as exc:
+                    print(
+                        "Screenshot capture error "
+                        f"({type(exc).__name__}): {exc}"
+                    )
+                    payload = {"error": "Screenshot capture failed."}
+
+                await websocket.send(json.dumps({
+                    "type": "screenshot_result",
+                    "request_id": request_id,
+                    **payload,
+                }))
+                continue
+
             if message_type != "command":
                 continue
 
             command = data.get("command")
-            if not isinstance(command, str) or not command:
-                print("Ignored invalid command message.")
+            if command not in AGENT_ALLOWED_COMMANDS:
+                print("Ignored command that is not on the allowlist.")
                 continue
 
             result = await execute_command(command)
